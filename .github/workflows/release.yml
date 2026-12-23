@@ -1,0 +1,59 @@
+# タグ vX.Y.Z を push すると Windows でビルドし、GitHub Release に
+# インストーラーと SHA256SUMS.txt を添付する。
+name: release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: タグとソースのバージョン一致を確認
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $src = (Select-String -Path app.py -Pattern '^__version__\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          if ("v$src" -ne "${{ github.ref_name }}") { throw "__version__ ($src) とタグが一致しません" }
+
+      - name: Inno Setup の用意
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup -y --no-progress }
+
+      - name: ビルド
+        shell: pwsh
+        run: .\build.ps1
+
+      - name: exe の起動確認
+        shell: pwsh
+        run: |
+          $p = Start-Process dist\ScreenRecorder\ScreenRecorder.exe -ArgumentList "--version" -PassThru
+          if (-not $p.WaitForExit(60000)) { $p.Kill(); throw "起動確認が60秒で終わりませんでした" }
+          if ($p.ExitCode -ne 0) { throw "exe failed ($($p.ExitCode))" }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer
+          path: |
+            dist/ScreenRecorder-Setup-*.exe
+            dist/SHA256SUMS.txt
+
+      - name: Release 作成
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/ScreenRecorder-Setup-*.exe
+            dist/SHA256SUMS.txt
+          generate_release_notes: true
