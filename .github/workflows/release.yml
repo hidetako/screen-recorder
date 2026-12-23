@@ -4,15 +4,23 @@ name: release
 on:
   push:
     tags: ["v*"]
+  # Pull Request では署名なしで組み立てと動作だけを確かめる
+  pull_request:
+  # 手動実行: 署名まで行うが、Release は作らない
   workflow_dispatch:
 
 permissions:
   contents: write
+  id-token: write   # 署名用の Azure ログイン(OIDC)
 
 jobs:
   build:
     runs-on: windows-latest
     timeout-minutes: 40
+    # 署名できるのは signing 環境だけ。確認前のコードに署名しないよう、Pull Request は入れない
+    environment: ${{ github.event_name != 'pull_request' && 'signing' || '' }}
+    env:
+      DO_SIGN: ${{ github.event_name != 'pull_request' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -31,6 +39,23 @@ jobs:
         run: |
           if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup -y --no-progress }
 
+      # ---- 発行元の署名(Azure Artifact Signing)。ID は登録の番号で、鍵ではない ----
+      - uses: actions/setup-dotnet@v4
+        if: env.DO_SIGN == 'true'
+        with:
+          dotnet-version: "10.0.x"
+      - name: Azure にログイン(署名用)
+        if: env.DO_SIGN == 'true'
+        uses: azure/login@v2
+        with:
+          client-id: 7d21baee-e240-4f02-9100-036b0955a037
+          tenant-id: 22bc728f-532a-4e97-bd16-5c05de6ebdeb
+          subscription-id: 9c006eb8-16ad-45bd-94d2-290ef794c654
+      - name: 署名の道具をそろえる
+        if: env.DO_SIGN == 'true'
+        shell: pwsh
+        run: ./.github/scripts/signing-setup.ps1
+
       - name: ビルド
         shell: pwsh
         run: .\build.ps1
@@ -42,12 +67,32 @@ jobs:
           if (-not $p.WaitForExit(60000)) { $p.Kill(); throw "起動確認が60秒で終わりませんでした" }
           if ($p.ExitCode -ne 0) { throw "exe failed ($($p.ExitCode))" }
 
+      - name: インストール → 上書き更新 → アンインストールの確認
+        shell: pwsh
+        timeout-minutes: 8
+        run: ./.github/scripts/smoke-test.ps1
+
+      - name: 署名のない同梱ファイルの一覧
+        shell: pwsh
+        run: |
+          $all = Get-ChildItem dist\ScreenRecorder -Recurse -File | Where-Object { $_.Extension -in '.exe', '.dll', '.pyd' }
+          $bad = @($all | Where-Object { (Get-AuthenticodeSignature $_.FullName).Status -ne 'Valid' })
+          "実行ファイル・部品 $($all.Count) 個のうち、有効な署名なし $($bad.Count) 個"
+          $bad | ForEach-Object { $_.FullName.Substring($PWD.Path.Length + 1) }
+
       - uses: actions/upload-artifact@v4
         with:
           name: installer
           path: |
             dist/ScreenRecorder-Setup-*.exe
             dist/SHA256SUMS.txt
+
+      - name: 公開直前の署名確認
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          if (-not $env:SIGNTOOL) { throw "署名の道具が無いため公開を中止します" }
+          ./.github/scripts/sign-files.ps1 -VerifyOnly "dist\ScreenRecorder\ScreenRecorder.exe" (Get-Item dist\ScreenRecorder-Setup-*.exe).FullName
 
       - name: Release 作成
         if: startsWith(github.ref, 'refs/tags/v')
