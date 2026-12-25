@@ -9,7 +9,7 @@ AppId={{B7E0C3D2-41A6-4C1E-9F57-2A8D6E3B5C14}
 AppName=画面録画
 AppVersion={#AppVersion}
 AppVerName=画面録画 {#AppVersion}
-AppPublisher=Yorozu Solutions
+AppPublisher=画面録画
 AppPublisherURL=https://github.com/hidetako/screen-recorder
 PrivilegesRequired=lowest
 DefaultDirName={userpf}\ScreenRecorder
@@ -26,6 +26,11 @@ ArchitecturesInstallIn64BitMode=x64compatible
 ; 録画中の強制終了を避けるため、起動中なら閉じるよう案内する
 AppMutex=ScreenRecorderAppMutex
 MinVersion=10.0.18362
+; 発行元の署名(CI だけ)。インストーラーとアンインストーラーの両方に付く。発行元名は証明書から表示される
+#ifdef SignToolName
+SignTool={#SignToolName}
+SignedUninstaller=yes
+#endif
 
 [Languages]
 Name: "japanese"; MessagesFile: "compiler:Languages\Japanese.isl"

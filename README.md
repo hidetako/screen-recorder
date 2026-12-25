@@ -8,8 +8,9 @@ Windows の特定のウィンドウ、または画面の一部を、PC の再生
 [Releases](https://github.com/hidetako/screen-recorder/releases) から
 `ScreenRecorder-Setup-x.y.z.exe` をダウンロードして実行します。管理者権限は不要です。
 
-署名のないアプリのため、初回に「Windows によって PC が保護されました」と表示されることがあります。
-配布元がこのリポジトリであることを確認のうえ、「詳細情報」→「実行」で進めてください。
+v1.0.1 以降は、アプリ本体・インストーラー・アンインストーラーに電子署名が付きます（v1.0.0 は署名なし）。
+署名があっても、公開直後などは Windows の警告が出ることがあります。
+その場合はファイルの「プロパティ」→「デジタル署名」で発行元を確認してから進めてください。
 
 ## 使い方
 
@@ -53,7 +54,8 @@ python -m venv .venv
 * テスト: `.venv\Scripts\python -m unittest discover tests`
 * 映像と音のずれの実測: `.venv\Scripts\python tests\sync_check.py testout`
 * ビルド: `.\build.ps1`（Inno Setup 6 が必要）
-* リリース: `app.py` の `__version__` を上げ、同じ番号のタグ `vX.Y.Z` を push すると自動で作成されます。
+* リリース: `app.py` の `__version__` を上げ、同じ番号のタグ `vX.Y.Z` を push すると、署名のうえ自動で作成されます。
+* 署名は GitHub Actions の `signing` 環境だけで行います。手元のビルドと Pull Request では署名しません。
 
 ## ライセンス
 

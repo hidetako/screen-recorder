@@ -15,7 +15,7 @@ from tkinter import filedialog, messagebox, ttk
 import transcribe
 import winutil
 
-__version__ = "1.0.0"
+__version__ = "1.0.1"
 APP_NAME = "画面録画"
 DATA = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "ScreenRecorderData"
 SETTINGS = DATA / "settings.json"
