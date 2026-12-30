@@ -11,20 +11,23 @@ import tempfile
 import threading
 import time
 import tkinter as tk
+import webbrowser
 from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 import overlay
 import transcribe
+import updater
 import winutil
 
-__version__ = "1.0.2"
+__version__ = "1.0.3"
 APP_NAME = "画面録画"
 DATA = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "ScreenRecorderData"
 SETTINGS = DATA / "settings.json"
 MODEL_DIR = DATA / "models"
 COUNTDOWN = 5
+UPDATE_INTERVAL = 24 * 3600 * 1000
 HERE = Path(getattr(sys, "_MEIPASS", Path(__file__).parent))
 
 
@@ -131,6 +134,10 @@ class App:
         root.after(100, self.tick)
         root.after(100, self.track_frame)
         root.after(600, self.offer_recovery)
+        self.update_version = None
+        self.update_file = None
+        self.updating = False
+        root.after(3000, self.check_update)
 
     @staticmethod
     def warm_up():
@@ -233,7 +240,14 @@ class App:
         ttk.Label(f, textvariable=self.tr_status, wraplength=620).grid(
             row=10, column=0, columnspan=3, sticky="w")
         ttk.Button(f, text="保存先を開く", command=self.open_folder).grid(
-            row=11, column=0, columnspan=3, sticky="e", pady=(8, 0))
+            row=11, column=2, sticky="ew", pady=(8, 0))
+        self.update_bar = ttk.Frame(f)
+        self.update_bar.grid(row=11, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        self.update_text = tk.StringVar()
+        ttk.Label(self.update_bar, textvariable=self.update_text).pack(side="left")
+        self.update_button = ttk.Button(self.update_bar, text="更新する", command=self.on_update)
+        self.notes_button = ttk.Button(self.update_bar, text="変更点",
+                                       command=lambda: webbrowser.open(updater.release_page(self.update_version)))
 
     def refresh_windows(self):
         keep = self.selected_hwnd()
@@ -558,6 +572,93 @@ class App:
         else:
             self.tr_status.set("書き起こしを準備しています…")
 
+    # ---- 更新 ----
+    def check_update(self):
+        """新しい版があるかだけを調べて知らせる。入れ替えは「更新する」を押したときだけ"""
+        self.root.after(UPDATE_INTERVAL, self.check_update)
+
+        def work():
+            try:
+                found = updater.find_update(__version__)
+            except Exception as e:  # オフラインなど。使うじゃまをしない
+                logging.info("update check: %s", e)
+                return
+            if found:
+                self.events.put(("update_found", found))
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_update(self):
+        if not getattr(sys, "frozen", False):
+            webbrowser.open(updater.release_page(self.update_version))
+            return
+        if self.update_file:
+            self.install_update()
+            return
+        self.updating = True
+        self.update_button.configure(state="disabled")
+        version = self.update_version
+
+        def work():
+            shown = -1
+
+            def progress(ratio):
+                nonlocal shown
+                if int(ratio * 100) != shown:
+                    shown = int(ratio * 100)
+                    self.events.put(("update_progress", shown))
+            try:
+                setup = updater.download(version, DATA / "update", progress)
+                self.events.put(("update_ready", (setup, updater.verify(setup, sys.executable))))
+            except Exception as e:
+                logging.exception("update")
+                self.events.put(("update_failed", str(e) if isinstance(e, updater.UpdateError)
+                                 else "ダウンロードできませんでした。通信を確かめてください。"))
+        threading.Thread(target=work, daemon=True).start()
+
+    def handle_update(self, kind, value):
+        if kind == "update_found":
+            if self.updating or self.update_file:
+                return
+            self.update_version = value
+            self.update_text.set(f"新しい版 {value} があります。")
+            self.update_button.pack(side="left", padx=(8, 0))
+            self.notes_button.pack(side="left", padx=(4, 0))
+        elif kind == "update_progress":
+            self.update_text.set(f"更新をダウンロードしています… {value}%"
+                                 if value < 100 else "電子署名を確かめています…")
+        elif kind == "update_failed":
+            self.updating = False
+            self.update_text.set("更新できませんでした。")
+            self.info.set(value)
+            self.update_button.configure(state="normal", text="もう一度")
+        elif kind == "update_ready":
+            self.updating = False
+            self.update_file, publisher = value
+            self.update_button.configure(state="normal", text="更新して開き直す")
+            self.update_text.set(f"新しい版 {self.update_version} の準備ができました。")
+            if publisher and not messagebox.askyesno(
+                    APP_NAME, f"新しい版の発行元は「{publisher}」です。\n"
+                    "いまの版とは発行元の登録が異なります。更新しますか？", default="no"):
+                self.update_file = None
+                self.update_text.set("更新を見送りました。")
+                return
+            if self.state == "idle" and not self.job:
+                self.install_update()
+
+    def install_update(self):
+        if self.state != "idle" or self.job or self.pending:
+            self.info.set("録画と書き起こしが終わってから更新してください。")
+            return
+        try:
+            updater.install_after_exit(self.update_file, sys.executable, os.getpid())
+        except OSError as e:
+            self.info.set(f"更新を始められませんでした。\n{e}")
+            return
+        logging.info("update to %s", self.update_version)
+        self.save_settings()
+        self.frame.hide()
+        self.root.destroy()
+
     # ---- 定期処理 ----
     def tick(self):
         try:
@@ -571,6 +672,12 @@ class App:
             logging.exception("tick")
         self.root.after(200, self.tick)
 
+    def closed(self):
+        try:
+            return not self.root.winfo_exists()
+        except tk.TclError:
+            return True
+
     def handle_events(self):
         """他スレッドからの知らせを処理する。画面を閉じたら True"""
         try:
@@ -578,6 +685,11 @@ class App:
                 kind, value = self.events.get_nowait()
                 if kind == "hotkey":
                     self.toggle()
+                    continue
+                if kind.startswith("update_"):
+                    self.handle_update(kind, value)
+                    if self.closed():
+                        return True
                     continue
                 if kind == "recovered":
                     self.recovering = False
