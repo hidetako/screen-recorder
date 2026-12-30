@@ -649,7 +649,7 @@ class App:
             self.warning = ("対象のウィンドウが最小化されています。開始時に元の大きさへ戻します。"
                             if winutil.is_minimized(hwnd) else self.follow_part())
             self.info.set(self.warning)
-        if left <= 1:       # 録画の準備に1秒ほどかかる
+        if left <= 2.5:     # 録画の準備に1〜2秒かかる
             self.start_reserved()
             return
         text = hms(left + 0.999)
