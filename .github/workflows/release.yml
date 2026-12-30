@@ -39,6 +39,15 @@ jobs:
         run: |
           if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup -y --no-progress }
 
+      - name: 実際に録画する確認
+        shell: pwsh
+        run: |
+          python -m venv .venv
+          .\.venv\Scripts\python.exe -m pip install -q --require-hashes -r requirements.lock
+          if ($LASTEXITCODE -ne 0) { throw "pip failed" }
+          .\.venv\Scripts\python.exe tests\record_check.py $env:RUNNER_TEMP\rec
+          if ($LASTEXITCODE -ne 0) { throw "録画の確認に失敗しました" }
+
       # ---- 発行元の署名(Azure Artifact Signing)。ID は登録の番号で、鍵ではない ----
       - uses: actions/setup-dotnet@v4
         if: env.DO_SIGN == 'true'
@@ -96,9 +105,10 @@ jobs:
 
       - name: Release 作成
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            dist/ScreenRecorder-Setup-*.exe
-            dist/SHA256SUMS.txt
-          generate_release_notes: true
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $setup = (Get-Item dist\ScreenRecorder-Setup-*.exe).FullName
+          gh release create "${{ github.ref_name }}" $setup dist\SHA256SUMS.txt --verify-tag --title "${{ github.ref_name }}" --notes-file "docs/release-notes/${{ github.ref_name }}.md"
+          if ($LASTEXITCODE -ne 0) { throw "Release を作成できませんでした" }

@@ -8,6 +8,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 import numpy as np
 
 import app
+import overlay
 import recorder
 import transcribe
 
@@ -24,6 +25,27 @@ class Units(unittest.TestCase):
         self.assertEqual(out.shape, (800, 800, 4))
         self.assertEqual(out[0, 400, 0], 0)
         self.assertEqual(out[400, 400, 0], 255)
+
+    def test_fit_is_always_contiguous(self):
+        """横幅が奇数の画面で録画が丸ごと失敗した不具合の再発防止"""
+        for w in (400, 401):
+            for h in (300, 301):
+                out = recorder.fit(np.zeros((h, w, 4), np.uint8), w & ~1, h & ~1)
+                self.assertTrue(out.flags["C_CONTIGUOUS"], (w, h))
+                self.assertEqual(len(bytes(out.data)), (w & ~1) * (h & ~1) * 4)
+
+    def test_output_size(self):
+        self.assertEqual(recorder.output_size(1920, 1080), (1920, 1080))
+        self.assertEqual(recorder.output_size(5120, 1440), (3840, 1080))
+        w, h = recorder.output_size(4097, 4097)
+        self.assertTrue(w <= 3840 and h <= 2160 and w % 2 == 0 and h % 2 == 0)
+
+    def test_frame_surrounds_target_and_stays_on_screen(self):
+        screen = (0, 0, 1920, 1080)
+        for r in overlay.frame_rects((100, 100, 500, 400), screen):
+            self.assertFalse(overlay.overlaps(r, (100, 100, 500, 400)))
+        for x, y, w, h in overlay.frame_rects(screen, screen):
+            self.assertTrue(x >= 0 and y >= 0 and x + w <= 1920 and y + h <= 1080)
 
     def test_outputs(self):
         with tempfile.TemporaryDirectory() as d:

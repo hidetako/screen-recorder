@@ -7,3 +7,4 @@ dist/
 .recording_*/
 *.mp4
 testout/
+hp/

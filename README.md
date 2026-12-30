@@ -20,11 +20,14 @@ v1.0.1 以降は、アプリ本体・インストーラー・アンインスト�
 4. 停止は **Ctrl+Alt+F9**、または画面の「停止して保存」
 
 * 保存先の初期値は `ビデオ\ScreenRecorder` です。
+* 選んでいるウィンドウや範囲は赤い枠で示します。枠は録画に写りません。じゃまなら「赤枠を出す」を外してください。
+* 録画中に枠がオレンジ色になったら、音が出ていない、映像が止まっているなどの問題があります。アプリの画面に内容が出ます。
 * 録画時間を「自動停止」に入れておくと、席を外しても止まります。録画中は PC がスリープしません。
 * アプリや PC が途中で落ちた場合、次回起動時に復旧を案内します。
 
 ## 録画のコツと制限
 
+* 3840×2160 を超える画面は、縦横の比を保って縮めて録画します。
 * 音声は PC から出る音をすべて録音します。通知音や他のアプリの音も入ります。
 * 録画中にイヤホンの抜き差しなどで音の出力先を変えると、音が録れなくなります。
 * 対象のウィンドウを最小化したり、他のウィンドウで完全に隠したりすると、映像が止まることがあります。
@@ -41,23 +44,25 @@ v1.0.1 以降は、アプリ本体・インストーラー・アンインスト�
 * 認識モデルは初回だけ Hugging Face からダウンロードします。
 * 専門用語や人名は誤ることがあります。使う前に内容を確認してください。
 
-モデルと設定は `%LOCALAPPDATA%\ScreenRecorderData` にあり、アンインストール後も残ります。
+モデル、設定、動作の記録（`app.log`。ウィンドウ名や録画の内容は含みません）は `%LOCALAPPDATA%\ScreenRecorderData` にあり、アンインストール後も残ります。
 
 ## 開発
 
 ```
 python -m venv .venv
-.venv\Scripts\python -m pip install -r requirements.txt
+.venv\Scripts\python -m pip install --require-hashes -r requirements.lock
 .venv\Scripts\python app.py
 ```
 
 * テスト: `.venv\Scripts\python -m unittest discover tests`
+* 実際に録画する確認: `.venv\Scripts\python tests\record_check.py testout`
+* 部品の更新: `requirements.txt` を直し、`uv pip compile requirements.txt --generate-hashes --python-platform windows --python-version 3.12 -o requirements.lock`
 * 映像と音のずれの実測: `.venv\Scripts\python tests\sync_check.py testout`
 * ビルド: `.\build.ps1`（Inno Setup 6 が必要）
-* リリース: `app.py` の `__version__` を上げ、同じ番号のタグ `vX.Y.Z` を push すると、署名のうえ自動で作成されます。
+* リリース: `app.py` の `__version__` を上げ、`docs/release-notes/vX.Y.Z.md` を書き、同じ番号のタグ `vX.Y.Z` を push すると、署名のうえ自動で作成されます。
 * 署名は GitHub Actions の `signing` 環境だけで行います。手元のビルドと Pull Request では署名しません。
 
 ## ライセンス
 
 本体は MIT License。配布版には ffmpeg（GPL）などの第三者ソフトウェアを同梱しており、それぞれのライセンスに従います。
-ffmpeg のソース: https://ffmpeg.org/download.html
+一覧とソースコードの入手先は `licenses/THIRD_PARTY_NOTICES.txt` にあります（インストール先の `licenses` にも入ります）。
