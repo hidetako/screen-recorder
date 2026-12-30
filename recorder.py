@@ -22,6 +22,7 @@ log = logging.getLogger("recorder")
 NO_WINDOW = 0x08000000
 MAX_SIZE = (3840, 2160)     # これより大きい画面は縮めて録る（H.264 変換の上限対策）
 STALL_SECONDS = 5
+PREROLL = 8                 # 変換の準備が済んだことを確かめるために先に流すコマ数
 WORK_PREFIX = ".recording_"
 _encoder = None
 
@@ -188,13 +189,17 @@ def fit(frame, width, height):
 
 class Recorder:
     def __init__(self, out_path, fps=30, hwnd=None, monitor=None, crop=None, cursor=False):
-        """hwnd か monitor（1始まり）を指定。crop はモニター内の (左, 上, 右, 下)。"""
+        """hwnd か monitor（1始まり）を指定。crop は画面またはウィンドウの中の (左, 上, 右, 下)。
+
+        crop は録画中に書き換えてよい（動画の位置が変わったときに追いかけるため）。
+        """
         self.out_path = Path(out_path)
         self.fps = fps
         self.hwnd, self.monitor, self.crop, self.cursor = hwnd, monitor, crop, cursor
         self.work = self.out_path.parent / (WORK_PREFIX + self.out_path.stem)
         self.latest = None
         self.first = threading.Event()
+        self.ready = threading.Event()
         self.stopping = threading.Event()
         self.closed = False
         self.error = None
@@ -223,9 +228,9 @@ class Recorder:
         @cap.event
         def on_frame_arrived(frame, _control):
             img = frame.frame_buffer
-            if self.crop:
-                left, top, right, bottom = self.crop
-                img = img[top:bottom, left:right]
+            crop = self.crop
+            if crop:
+                img = img[crop[1]:crop[3], crop[0]:crop[2]]
             if img.size:
                 self.latest = img.copy()
                 self.first.set()
@@ -269,15 +274,24 @@ class Recorder:
             stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=self.log,
             creationflags=NO_WINDOW)
 
-        self.t0 = time.perf_counter()
-        if self.audio:
-            self.audio.start(self.t0)
-        self._progress = (0, self.t0)
         self.writer = threading.Thread(target=self._write_loop, daemon=True)
         self.writer.start()
+        if not self.ready.wait(20):
+            raise RecorderError(self.error or "映像の変換を始められませんでした。")
+        if self.audio:
+            self.audio.start(self.t0)
 
     def _write_loop(self):
         try:
+            # ハードウェア変換は準備に1〜2秒かかり、その間は書き込みが止まる。
+            # 先に数コマ流して準備を待ち、そこを録画の始まりとする（冒頭が静止画になるのを防ぐ）
+            for _ in range(PREROLL):
+                self.proc.stdin.write(fit(self.latest, self.width, self.height).data)
+                self.frames += 1
+            now = time.perf_counter()
+            self.t0 = now - self.frames / self.fps
+            self._progress = (self.frames, now)
+            self.ready.set()
             while not self.stopping.is_set():
                 due = self.t0 + self.frames / self.fps
                 now = time.perf_counter()

@@ -2,6 +2,7 @@
 import sys
 import tempfile
 import unittest
+from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
@@ -10,8 +11,10 @@ import numpy as np
 import app
 import overlay
 import recorder
+import schedule
 import transcribe
 import updater
+import videopart
 
 
 class Units(unittest.TestCase):
@@ -47,6 +50,54 @@ class Units(unittest.TestCase):
             self.assertFalse(overlay.overlaps(r, (100, 100, 500, 400)))
         for x, y, w, h in overlay.frame_rects(screen, screen):
             self.assertTrue(x >= 0 and y >= 0 and x + w <= 1920 and y + h <= 1080)
+
+    def test_schedule_times(self):
+        now = datetime(2026, 12, 31, 18, 40, 30)
+        at = lambda v: schedule.start_at(schedule.AT, v, now)
+        self.assertEqual(at("19:30"), datetime(2026, 12, 31, 19, 30))
+        for same in ("１９：３０", "1930", "19時30分", " 19:30 "):
+            self.assertEqual(at(same), at("19:30"))
+        self.assertEqual(at("18:40"), datetime(2027, 1, 1, 18, 40))     # 過ぎた時刻は翌日
+        self.assertEqual(schedule.start_at(schedule.AFTER, "２０", now), datetime(2026, 12, 31, 19, 0, 30))
+        self.assertIsNone(schedule.start_at(schedule.NOW, "x", now))
+        # 終了時刻は開始より後の最初の時刻（日付をまたぐ）
+        self.assertEqual(schedule.stop_at(schedule.UNTIL, "0:15", at("23:00")), datetime(2027, 1, 1, 0, 15))
+        self.assertEqual(schedule.stop_at(schedule.FOR, "90", at("19:30")), datetime(2026, 12, 31, 21, 0))
+        for bad in ("", "25:00", "19:60", "7", "abc", "-5", "19:3"):
+            with self.assertRaises(schedule.ScheduleError):
+                at(bad)
+        for bad in ("", "0", "1.5", "-3", "1441", "1時間"):
+            with self.assertRaises(schedule.ScheduleError):
+                schedule.stop_at(schedule.FOR, bad, now)
+
+    def test_schedule_words(self):
+        now = datetime(2026, 12, 31, 18, 40)
+        start, stop = datetime(2026, 12, 31, 19, 30), datetime(2026, 12, 31, 21, 0)
+        self.assertEqual(schedule.describe(start, stop, now),
+                         "19:30 に開始（50分後） → 21:00 に終了（録画 1時間30分）")
+        self.assertIsNone(schedule.doubts(start, stop, now))
+        self.assertIn("明日", schedule.doubts(datetime(2027, 1, 1, 18, 30), None, now))
+        self.assertIn("23時間", schedule.doubts(start, datetime(2027, 1, 1, 18, 30), now))
+
+    def test_find_moving_part(self):
+        """サイト風の白い画面の中で、四角い動画の部分を見つける"""
+        rng = np.random.default_rng(0)
+        page = np.full((860, 1300, 4), 255, np.uint8)
+        page[600:640, 40:700] = 90
+        noise = np.kron(rng.integers(0, 200, (61, 108, 4), np.uint8), np.ones((8, 8, 1), np.uint8))
+        frames = []
+        for i in range(12):
+            f = page.copy()
+            f[76:560, 20:880] = np.roll(noise, i * 24, 1)[:484, :860]
+            frames.append(f)
+        found = videopart.find_moving(frames)
+        for got, want in zip(found, (20, 76, 880, 560)):
+            self.assertLessEqual(abs(got - want), 4, found)
+        self.assertIsNone(videopart.find_moving([page] * 12))
+
+    def test_clip(self):
+        self.assertEqual(videopart.clip((-10, 5, 500, 900), (400, 300)), (0, 5, 400, 300))
+        self.assertIsNone(videopart.clip((390, 0, 500, 300), (400, 300)))
 
     def test_versions(self):
         self.assertTrue(updater.is_newer("1.0.10", "1.0.9"))
