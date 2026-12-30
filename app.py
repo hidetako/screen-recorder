@@ -1,7 +1,10 @@
 """画面録画 - ウィンドウまたは範囲を PC の再生音つきで MP4 に保存する"""
 import json
+import logging
+import logging.handlers
 import os
 import queue
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -12,10 +15,11 @@ from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
+import overlay
 import transcribe
 import winutil
 
-__version__ = "1.0.1"
+__version__ = "1.0.2"
 APP_NAME = "画面録画"
 DATA = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "ScreenRecorderData"
 SETTINGS = DATA / "settings.json"
@@ -27,7 +31,7 @@ HERE = Path(getattr(sys, "_MEIPASS", Path(__file__).parent))
 def load_settings():
     base = {"folder": str(Path.home() / "Videos" / "ScreenRecorder"), "fps": 30,
             "minutes": 0, "transcribe": False, "model": next(iter(transcribe.MODELS)),
-            "cursor": False}
+            "cursor": False, "frame": True}
     try:
         saved = json.loads(SETTINGS.read_text(encoding="utf-8"))
         base.update({k: v for k, v in saved.items() if k in base})
@@ -111,8 +115,13 @@ class App:
         self.events = queue.Queue()
         self.last_file = None
         self.quit_after_save = False
+        self.warning = ""
+        self.recovering = False
         self._build()
+        self.frame = overlay.TargetFrame(root)
         self.refresh_windows()
+        root.report_callback_exception = lambda *e: logging.error("callback", exc_info=e)
+        threading.Thread(target=self.warm_up, daemon=True).start()
         self.hotkey = winutil.HotKey(lambda: self.events.put(("hotkey", None)))
         self.hotkey.start()
         self.hotkey.ready.wait(2)
@@ -120,7 +129,17 @@ class App:
             self.info.set("Ctrl+Alt+F9 は他のアプリが使用中のため、停止は画面のボタンで行ってください。")
         root.protocol("WM_DELETE_WINDOW", self.on_close)
         root.after(100, self.tick)
+        root.after(100, self.track_frame)
         root.after(600, self.offer_recovery)
+
+    @staticmethod
+    def warm_up():
+        """重い部品の読み込みを先に済ませ、開始ボタンから録画までの遅れを減らす"""
+        try:
+            import recorder
+            recorder.pick_encoder()
+        except Exception:
+            logging.exception("warm up")
 
     # ---- 画面 ----
     def _build(self):
@@ -187,6 +206,8 @@ class App:
         w = ttk.Checkbutton(opt, text="マウスも映す", variable=self.cursor)
         w.pack(side="left")
         self.inputs.append(w)
+        self.show_frame = tk.BooleanVar(value=self.cfg["frame"])
+        ttk.Checkbutton(opt, text="赤枠を出す", variable=self.show_frame).pack(side="left", padx=(8, 0))
 
         tr = ttk.Frame(f)
         tr.grid(row=5, column=0, columnspan=3, sticky="w")
@@ -268,7 +289,8 @@ class App:
     def save_settings(self):
         cfg = {"folder": self.folder.get(), "fps": int(self.fps.get()),
                "minutes": self.auto_minutes(), "transcribe": self.auto_tr.get(),
-               "model": self.model.get(), "cursor": self.cursor.get()}
+               "model": self.model.get(), "cursor": self.cursor.get(),
+               "frame": self.show_frame.get()}
         try:
             DATA.mkdir(parents=True, exist_ok=True)
             SETTINGS.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
@@ -280,6 +302,35 @@ class App:
             return max(0, int(self.minutes.get()))
         except ValueError:
             return 0
+
+    # ---- 録画対象の枠 ----
+    def target_rect(self):
+        """いま選ばれている（録画している）部分の画面座標。見えていなければ None"""
+        if self.mode.get() == "window":
+            hwnd = self.rec.hwnd if self.rec else self.selected_hwnd()
+            if hwnd and winutil.is_window(hwnd) and not winutil.is_minimized(hwnd):
+                return winutil.window_rect(hwnd)
+        elif self.region:
+            index, (left, top, right, bottom) = self.region
+            monitors = winutil.list_monitors()
+            if index <= len(monitors):
+                x, y = monitors[index - 1][:2]
+                return left + x, top + y, right + x, bottom + y
+        return None
+
+    def track_frame(self):
+        try:
+            active = self.state in ("countdown", "recording") or (
+                self.state == "idle" and self.root.state() == "normal")
+            rect = self.target_rect() if active and self.show_frame.get() else None
+            if rect:
+                self.frame.show(rect, overlay.ORANGE if self.state == "recording" and self.warning
+                                else overlay.RED, avoid_inside=self.mode.get() == "region")
+            else:
+                self.frame.hide()
+        except Exception:
+            logging.exception("frame")
+        self.root.after(60, self.track_frame)
 
     # ---- 録画 ----
     def toggle(self):
@@ -316,6 +367,15 @@ class App:
             self.info.set("「範囲を選ぶ」で録画する範囲を指定してください。")
             return
         self.save_settings()
+        try:
+            Path(self.folder.get()).mkdir(parents=True, exist_ok=True)
+            free = shutil.disk_usage(self.folder.get()).free
+        except OSError as e:
+            self.info.set(f"保存先を使えません。別のフォルダを選んでください。\n{e}")
+            return
+        if free < 2e9:
+            self.info.set(f"保存先の空きが {free / 1e9:.1f} GB しかありません。2 GB以上空けてください。")
+            return
         self.set_state("countdown")
         self.root.iconify()
         self.countdown(COUNTDOWN)
@@ -352,6 +412,7 @@ class App:
             rec = Recorder(self.output_path(), **kw)
             rec.start()
         except Exception as e:
+            logging.exception("start")
             self.set_state("idle")
             self.root.title(f"{APP_NAME} {__version__}")
             self.root.deiconify()
@@ -359,11 +420,17 @@ class App:
             self.info.set(str(e))
             return
         self.rec = rec
+        self.warning = ""
+        self.disk_check = 0.0
+        logging.info("start %s size=%sx%s audio=%s", kw, rec.width, rec.height,
+                     rec.audio_error or rec.audio.device)
         self.limit = self.auto_minutes() * 60
         winutil.keep_awake(True)
         self.set_state("recording")
 
     def finish(self, reason):
+        if self.state != "recording" or self.rec is None:
+            return
         rec, self.rec = self.rec, None
         self.set_state("saving")
         self.status.set(f"{reason} MP4にまとめています…")
@@ -376,24 +443,32 @@ class App:
             try:
                 self.events.put(("saved", rec.stop()))
             except Exception as e:
+                logging.exception("save")
                 self.events.put(("save_failed", str(e)))
         threading.Thread(target=work, daemon=True).start()
 
     def on_saved(self, path):
         self.last_file = path
-        self.name.set("")
         size = Path(path).stat().st_size / 1048576
-        self.status.set(f"保存しました: {Path(path).name}（{size:,.0f} MB）")
+        self.status.set(f"保存しました: {Path(path).name}（{size:,.1f} MB）")
+        if Path(path).suffix == ".m4a":
+            self.info.set("映像を保存できなかったため、音声だけを残しました。")
+        if self.recovering:
+            return
+        self.name.set("")
         if self.auto_tr.get() and not self.quit_after_save:
             self.enqueue_transcription(path)
 
     def offer_recovery(self):
-        from recorder import finalize, leftovers
+        from recorder import WORK_PREFIX, RecorderError, finalize, leftovers
         items = leftovers(self.folder.get())
         if not items or self.state != "idle":
             return
-        if not messagebox.askyesno(APP_NAME, f"前回正常に終了しなかった録画が {len(items)} 件あります。MP4に復旧しますか？"):
+        if not messagebox.askyesno(APP_NAME, f"前回正常に終了しなかった録画が {len(items)} 件あります。復旧しますか？"):
             return
+        if self.state != "idle":    # 確認中にホットキーで録画が始まった
+            return
+        self.recovering = True
         self.set_state("saving")
         self.status.set("復旧しています…")
 
@@ -402,7 +477,15 @@ class App:
                 try:
                     self.events.put(("saved", finalize(item)))
                 except Exception as e:
-                    self.events.put(("save_failed", str(e)))
+                    logging.exception("recover %s", item)
+                    try:    # 起動のたびに同じ確認を出さない
+                        kept = item.rename(item.with_name(item.name.replace(WORK_PREFIX, "復旧不可_", 1)))
+                    except OSError:
+                        kept = item
+                    self.events.put(("save_failed", f"復旧できませんでした。データは {kept} にあります。\n{e}"
+                                     if not isinstance(e, RecorderError) else
+                                     f"復旧できませんでした。データは {kept} にあります。"))
+            self.events.put(("recovered", None))
         threading.Thread(target=work, daemon=True).start()
 
     # ---- 書き起こし ----
@@ -478,29 +561,44 @@ class App:
     # ---- 定期処理 ----
     def tick(self):
         try:
+            if self.handle_events():
+                return
+            if self.state == "recording":
+                self.watch_recording()
+            if self.job:
+                self.poll_transcription()
+        except Exception:   # 1回の失敗で自動停止やホットキーまで止めない
+            logging.exception("tick")
+        self.root.after(200, self.tick)
+
+    def handle_events(self):
+        """他スレッドからの知らせを処理する。画面を閉じたら True"""
+        try:
             while True:
                 kind, value = self.events.get_nowait()
                 if kind == "hotkey":
                     self.toggle()
                     continue
-                self.set_state("idle")
-                self.root.title(f"{APP_NAME} {__version__}")
-                if kind == "saved":
-                    self.on_saved(value)
+                if kind == "recovered":
+                    self.recovering = False
+                if not self.recovering:
+                    self.set_state("idle")
+                    self.root.title(f"{APP_NAME} {__version__}")
+                if kind == "recovered":
                     if self.quit_after_save:
                         self.root.destroy()
-                        return
+                        return True
+                elif kind == "saved":
+                    self.on_saved(value)
+                    if self.quit_after_save and not self.recovering:
+                        self.root.destroy()
+                        return True
                 else:
                     self.quit_after_save = False
                     self.status.set("保存に失敗しました。")
                     self.info.set(value)
         except queue.Empty:
-            pass
-        if self.state == "recording":
-            self.watch_recording()
-        if self.job:
-            self.poll_transcription()
-        self.root.after(200, self.tick)
+            return False
 
     def watch_recording(self):
         rec = self.rec
@@ -512,7 +610,7 @@ class App:
         warn = ""
         if rec.audio_error:
             warn = rec.audio_error + " 映像のみ録画しています。"
-        elif rec.audio.error:
+        elif rec.audio.error or not rec.audio.alive():
             warn = "音声の録音が止まりました。いったん停止して録り直してください。"
         elif time.perf_counter() - rec.audio.last_sound > 15:
             warn = f"15秒以上、音が検出されていません（録音元: {rec.audio.device}）。"
@@ -520,9 +618,16 @@ class App:
             warn = "対象のウィンドウが最小化されているため、映像が止まっています。"
         elif rec.lag > 1:
             warn = "PCの処理が追いついていません。60コマなら30コマに下げてください。"
+        self.warning = warn
         self.info.set(warn)
-        if rec.error:
-            self.finish(rec.error)
+        error = rec.check()
+        if sec >= self.disk_check:
+            self.disk_check = sec + 10
+            if rec.low_disk():
+                self.finish("保存先の空き容量が少なくなったため停止しました。")
+                return
+        if error:
+            self.finish(error)
         elif rec.closed or (rec.hwnd and not winutil.is_window(rec.hwnd)):
             self.finish("対象のウィンドウが閉じられました。")
         elif self.limit and sec >= self.limit:
@@ -531,6 +636,9 @@ class App:
     def on_close(self):
         if self.state == "recording":
             if messagebox.askyesno(APP_NAME, "録画を停止し、保存してから終了しますか？"):
+                if self.state == "idle":    # 確認中に自動停止して保存まで済んだ
+                    self.root.destroy()
+                    return
                 self.quit_after_save = True
                 self.finish("終了処理中。")
             return
@@ -545,6 +653,22 @@ class App:
             self.tr_done("")
         self.save_settings()
         self.root.destroy()
+
+
+def setup_log():
+    """不具合の調査用。ウィンドウ名や録画の内容は書かない。"""
+    try:
+        DATA.mkdir(parents=True, exist_ok=True)
+        handler = logging.handlers.RotatingFileHandler(
+            DATA / "app.log", maxBytes=500_000, backupCount=1, encoding="utf-8")
+    except OSError:
+        return
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+    logging.getLogger().addHandler(handler)
+    logging.getLogger().setLevel(logging.INFO)
+    threading.excepthook = lambda a: logging.error(
+        "thread", exc_info=(a.exc_type, a.exc_value, a.exc_traceback))
+    logging.info("app %s", __version__)
 
 
 def selftest(folder, seconds):
@@ -578,6 +702,7 @@ def main():
         root.withdraw()
         messagebox.showinfo(APP_NAME, "既に起動しています。タスクバーを確認してください。")
         return 0
+    setup_log()
     App(root)
     root.mainloop()
     return 0

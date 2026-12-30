@@ -1,0 +1,25 @@
+画面録画（ScreenRecorder）に同梱している主な第三者ソフトウェア
+
+■ FFmpeg 9.0.2 （別の実行ファイルとして呼び出し）
+  ライセンス: GNU General Public License version 3 以降（全文は GPL-3.0.txt）
+  libx264（GPL v2 以降）などを含む構成です。改変していません。
+  配布元: imageio-ffmpeg 0.8.2 に含まれる Windows 用バイナリ
+          https://github.com/imageio/imageio-binaries
+          （ビルド: https://www.gyan.dev/ffmpeg/builds/ の essentials 版）
+  ソースコード: https://ffmpeg.org/releases/ （ffmpeg-9.0.2）
+                https://code.videolan.org/videolan/x264
+  構成の詳細は、同梱の ffmpeg を -version を付けて実行すると表示されます。
+
+■ そのほかの主な部品
+  Python (PSF License) / Tcl/Tk (Tcl/Tk License) / NumPy (BSD) / OpenCV (Apache 2.0)
+  windows-capture (MIT) / PyAudioWPatch (MIT) / PortAudio (MIT) / imageio-ffmpeg (BSD)
+  faster-whisper (MIT) / CTranslate2 (MIT) / ONNX Runtime (MIT) / PyAV (BSD)
+  tokenizers, huggingface_hub (Apache 2.0) / PyInstaller (GPL、同梱物への適用除外つき)
+  OpenCV と PyAV は FFmpeg のライブラリ（LGPL）を含みます。
+
+  各部品のライセンス文は、インストール先の _internal フォルダーにある
+  「*.dist-info」などのフォルダーに入っているものがあります。
+
+■ 音声認識モデル（同梱していません。初回にダウンロードします）
+  Systran/faster-whisper-small (MIT)
+  mobiuslabsgmbh/faster-whisper-large-v3-turbo (MIT)

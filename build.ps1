@@ -9,7 +9,7 @@ Write-Host "== ScreenRecorder v$version =="
 
 if (-not (Test-Path .venv)) { python -m venv .venv }
 $py = ".\.venv\Scripts\python.exe"
-& $py -m pip install -q --disable-pip-version-check -r requirements.txt pyinstaller==6.*
+& $py -m pip install -q --disable-pip-version-check --require-hashes -r requirements.lock
 if ($LASTEXITCODE -ne 0) { throw "pip failed" }
 & $py -m unittest discover tests
 if ($LASTEXITCODE -ne 0) { throw "tests failed" }

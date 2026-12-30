@@ -73,6 +73,43 @@ def list_windows():
     return found
 
 
+def window_rect(hwnd):
+    """影を除いた、見た目どおりの外枠 (左, 上, 右, 下)"""
+    r = wintypes.RECT()
+    if dwmapi.DwmGetWindowAttribute(hwnd, 9, ctypes.byref(r), ctypes.sizeof(r)) != 0:
+        user32.GetWindowRect(hwnd, ctypes.byref(r))
+    return r.left, r.top, r.right, r.bottom
+
+
+def monitor_of(rect):
+    """rect と最も広く重なるモニターの範囲"""
+    left, top, right, bottom = rect
+
+    def shared(m):
+        return (max(0, min(right, m[2]) - max(left, m[0]))
+                * max(0, min(bottom, m[3]) - max(top, m[1])))
+    return max(list_monitors(), key=shared)
+
+
+def make_overlay(widget_id):
+    """クリックを通し、フォーカスを奪わず、録画に写らない窓にする。写らない設定ができたら True。"""
+    user32.GetAncestor.restype = wintypes.HWND
+    user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+    user32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
+    user32.GetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
+    user32.SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
+    user32.SetWindowDisplayAffinity.argtypes = [wintypes.HWND, wintypes.DWORD]
+    user32.SetLayeredWindowAttributes.argtypes = [
+        wintypes.HWND, wintypes.DWORD, wintypes.BYTE, wintypes.DWORD]
+    hwnd = user32.GetAncestor(widget_id, 2)
+    style = user32.GetWindowLongPtrW(hwnd, -20)
+    # LAYERED | TRANSPARENT | NOACTIVATE | TOOLWINDOW
+    user32.SetWindowLongPtrW(hwnd, -20, style | 0x80000 | 0x20 | 0x8000000 | 0x80)
+    user32.SetLayeredWindowAttributes(hwnd, 0, 255, 2)
+    return bool(user32.SetWindowDisplayAffinity(hwnd, 0x11))
+
+
 def is_window(hwnd):
     return bool(user32.IsWindow(hwnd))
 
