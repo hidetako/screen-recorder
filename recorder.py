@@ -188,7 +188,10 @@ def fit(frame, width, height):
 
 class Recorder:
     def __init__(self, out_path, fps=30, hwnd=None, monitor=None, crop=None, cursor=False):
-        """hwnd か monitor（1始まり）を指定。crop はモニター内の (左, 上, 右, 下)。"""
+        """hwnd か monitor（1始まり）を指定。crop は画面またはウィンドウの中の (左, 上, 右, 下)。
+
+        crop は録画中に書き換えてよい（動画の位置が変わったときに追いかけるため）。
+        """
         self.out_path = Path(out_path)
         self.fps = fps
         self.hwnd, self.monitor, self.crop, self.cursor = hwnd, monitor, crop, cursor
@@ -223,9 +226,9 @@ class Recorder:
         @cap.event
         def on_frame_arrived(frame, _control):
             img = frame.frame_buffer
-            if self.crop:
-                left, top, right, bottom = self.crop
-                img = img[top:bottom, left:right]
+            crop = self.crop
+            if crop:
+                img = img[crop[1]:crop[3], crop[0]:crop[2]]
             if img.size:
                 self.latest = img.copy()
                 self.first.set()

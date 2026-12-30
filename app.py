@@ -17,31 +17,38 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 import overlay
+import schedule
 import transcribe
 import updater
 import winutil
 
-__version__ = "1.0.3"
+__version__ = "1.1.0"
 APP_NAME = "画面録画"
 DATA = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "ScreenRecorderData"
 SETTINGS = DATA / "settings.json"
 MODEL_DIR = DATA / "models"
 COUNTDOWN = 5
+WHOLE, VIDEO, PICK = "ウィンドウ全体", "動画の部分だけ", "囲んで選ぶ"
 UPDATE_INTERVAL = 24 * 3600 * 1000
 HERE = Path(getattr(sys, "_MEIPASS", Path(__file__).parent))
 
 
 def load_settings():
     base = {"folder": str(Path.home() / "Videos" / "ScreenRecorder"), "fps": 30,
-            "minutes": 0, "transcribe": False, "model": next(iter(transcribe.MODELS)),
+            "start_value": "", "stop_mode": schedule.MANUAL, "stop_value": "", "transcribe": False, "model": next(iter(transcribe.MODELS)),
             "cursor": False, "frame": True}
     try:
         saved = json.loads(SETTINGS.read_text(encoding="utf-8"))
         base.update({k: v for k, v in saved.items() if k in base})
+        if saved.get("minutes") and "stop_mode" not in saved:   # 1.0.3 以前の「自動停止」
+            base.update(stop_mode=schedule.FOR, stop_value=str(saved["minutes"]))
     except (OSError, ValueError, AttributeError):
         pass
     if base["model"] not in transcribe.MODELS:
         base["model"] = next(iter(transcribe.MODELS))
+    if base["stop_mode"] != schedule.FOR:
+        # 前回の終了時刻が残っていて、次の録画が途中で切れるのを防ぐ
+        base["stop_mode"] = schedule.MANUAL
     return base
 
 
@@ -107,9 +114,15 @@ class App:
     def __init__(self, root):
         self.root = root
         self.cfg = load_settings()
-        self.state = "idle"          # idle / countdown / recording / saving
+        self.state = "idle"          # idle / waiting / countdown / recording / saving
         self.rec = None
+        self.start_time = self.stop_time = None
         self.region = None
+        self.crop = None            # ウィンドウの中の録る部分 (左, 上, 右, 下)
+        self.crop_size = None       # crop を決めたときのウィンドウの大きさ
+        self.watcher = None
+        self.detecting = False
+        self.resized_at = None
         self.windows = []
         self.job = None              # 書き起こしプロセス
         self.job_status = None
@@ -172,11 +185,22 @@ class App:
 
         self.mode = tk.StringVar(value="window")
         add(ttk.Radiobutton(f, text="ウィンドウ", variable=self.mode, value="window"),
-            row=0, column=0, sticky="w")
-        self.combo = add(ttk.Combobox(f, state="readonly", width=52), row=0, column=1, sticky="ew")
-        self.combo.bind("<<ComboboxSelected>>", lambda _e: self.mode.set("window"))
+            row=0, column=0, sticky="nw")
+        cell = ttk.Frame(f)
+        cell.grid(row=0, column=1, sticky="ew")
+        cell.columnconfigure(2, weight=1)
+        self.combo = add(ttk.Combobox(cell, state="readonly", width=52),
+                         row=0, column=0, columnspan=3, sticky="ew")
+        self.combo.bind("<<ComboboxSelected>>", self.window_picked)
+        ttk.Label(cell, text="録る部分").grid(row=1, column=0, sticky="w", pady=(4, 0))
+        self.part = tk.StringVar(value=WHOLE)
+        w = add(ttk.Combobox(cell, textvariable=self.part, values=[WHOLE, VIDEO, PICK], width=16,
+                             state="readonly"), row=1, column=1, padx=6, pady=(4, 0), sticky="w")
+        w.bind("<<ComboboxSelected>>", self.part_picked)
+        self.part_text = tk.StringVar()
+        ttk.Label(cell, textvariable=self.part_text).grid(row=1, column=2, sticky="w", pady=(4, 0))
         add(ttk.Button(f, text="一覧を更新", command=self.refresh_windows),
-            row=0, column=2, padx=(6, 0), sticky="ew")
+            row=0, column=2, padx=(6, 0), sticky="new")
 
         add(ttk.Radiobutton(f, text="範囲", variable=self.mode, value="region"),
             row=1, column=0, sticky="w", pady=6)
@@ -196,19 +220,24 @@ class App:
         add(ttk.Entry(f, textvariable=self.name), row=3, column=1, sticky="ew")
         ttk.Label(f, text="空欄なら日時").grid(row=3, column=2, sticky="w", padx=(6, 0))
 
-        opt = ttk.Frame(f)
-        opt.grid(row=4, column=0, columnspan=3, sticky="w", pady=(2, 6))
+        box = ttk.Frame(f)
+        box.grid(row=4, column=0, columnspan=3, sticky="w", pady=(2, 6))
+        plan = ttk.Frame(box)
+        plan.pack(anchor="w", pady=(0, 2))
+        self.start_mode, self.start_value = self._plan_input(
+            plan, "開始", schedule.START_MODES, schedule.NOW, self.cfg["start_value"])
+        self.stop_mode, self.stop_value = self._plan_input(
+            plan, "　　終了", schedule.STOP_MODES, self.cfg["stop_mode"], self.cfg["stop_value"])
+        self.plan_text = tk.StringVar()
+        ttk.Label(box, textvariable=self.plan_text, foreground="#205080").pack(anchor="w", pady=(0, 6))
+        opt = ttk.Frame(box)
+        opt.pack(anchor="w")
         ttk.Label(opt, text="なめらかさ").pack(side="left")
         self.fps = tk.StringVar(value=str(self.cfg["fps"]))
         w = ttk.Combobox(opt, textvariable=self.fps, values=["30", "60"], width=4, state="readonly")
         w.pack(side="left", padx=4)
         self.inputs.append(w)
-        ttk.Label(opt, text="コマ/秒　　自動停止").pack(side="left")
-        self.minutes = tk.StringVar(value=str(self.cfg["minutes"]))
-        w = ttk.Spinbox(opt, textvariable=self.minutes, from_=0, to=720, increment=10, width=5)
-        w.pack(side="left", padx=4)
-        self.inputs.append(w)
-        ttk.Label(opt, text="分後（0=しない）　").pack(side="left")
+        ttk.Label(opt, text="コマ/秒　　").pack(side="left")
         self.cursor = tk.BooleanVar(value=self.cfg["cursor"])
         w = ttk.Checkbutton(opt, text="マウスも映す", variable=self.cursor)
         w.pack(side="left")
@@ -249,6 +278,53 @@ class App:
         self.notes_button = ttk.Button(self.update_bar, text="変更点",
                                        command=lambda: webbrowser.open(updater.release_page(self.update_version)))
 
+    def _plan_input(self, parent, label, modes, mode, value):
+        """予約の種類と、分または時刻の入力欄"""
+        kind, text = tk.StringVar(value=mode), tk.StringVar(value=value)
+        ttk.Label(parent, text=label).pack(side="left")
+        combo = ttk.Combobox(parent, textvariable=kind, values=modes, width=10, state="readonly")
+        combo.pack(side="left", padx=4)
+        entry = ttk.Entry(parent, textvariable=text, width=7, justify="right")
+        hint = ttk.Label(parent, width=9)
+        entry.pack(side="left")
+        hint.pack(side="left", padx=(4, 0))
+        self.inputs.append(combo)
+
+        def update(*_):
+            """選んだ種類に合わせて欄を切り替える"""
+            chosen = kind.get()
+            if chosen == modes[0]:
+                hint.configure(text="")
+            else:
+                hint.configure(text="例 19:30" if chosen == "時刻" else "分")
+            entry.configure(state="normal" if self.state == "idle" and chosen != modes[0] else "disabled")
+
+        def picked(_e):
+            text.set("")
+            update()
+            entry.focus_set()
+        combo.bind("<<ComboboxSelected>>", picked)
+        self.plan_updates = getattr(self, "plan_updates", []) + [update]
+        update()
+        return kind, text
+
+    def plan(self, now):
+        """入力から (開始, 終了) の日時を求める。おかしければ ScheduleError"""
+        start = schedule.start_at(self.start_mode.get(), self.start_value.get(), now)
+        return start, schedule.stop_at(self.stop_mode.get(), self.stop_value.get(), start or now)
+
+    def show_plan(self):
+        now = datetime.now()
+        try:
+            start, stop = self.plan(now)
+            text = schedule.describe(start, stop, now)
+        except schedule.ScheduleError:
+            text = ""       # 入力の途中。開始するときに知らせる
+        self.plan_text.set(text)
+        label = "録画開始" if self.start_mode.get() == schedule.NOW else "録画を予約"
+        if self.main.cget("text") != label:
+            self.main.configure(text=label)
+
     def refresh_windows(self):
         keep = self.selected_hwnd()
         self.windows = winutil.list_windows()
@@ -258,10 +334,152 @@ class App:
             self.combo.current(ids.index(keep))
         else:
             self.combo.set("")
+            self.clear_part()
 
     def selected_hwnd(self):
         i = self.combo.current()
         return self.windows[i][0] if 0 <= i < len(self.windows) else None
+
+    # ---- ウィンドウの中の録る部分 ----
+    def window_picked(self, _e=None):
+        self.mode.set("window")
+        self.clear_part()
+
+    def clear_part(self):
+        if self.watcher:
+            self.watcher.stop()
+            self.watcher = None
+        self.part.set(WHOLE)
+        self.part_text.set("")
+        self.crop = self.crop_size = self.resized_at = None
+        self.detecting = False
+
+    def part_picked(self, _e=None):
+        choice, hwnd = self.part.get(), self.selected_hwnd()
+        self.clear_part()
+        self.mode.set("window")
+        self.info.set("")
+        if choice == WHOLE:
+            return
+        if not hwnd or not winutil.is_window(hwnd) or winutil.is_minimized(hwnd):
+            self.info.set("先に、録画するウィンドウを一覧から選び、画面に表示してください。")
+            return
+        self.part.set(choice)
+        if choice == VIDEO:
+            self.find_video(hwnd)
+        else:
+            self.root.withdraw()
+            self.root.after(250, lambda: RegionPicker(self.root, lambda r: self.part_drawn(hwnd, r)))
+
+    def part_drawn(self, hwnd, region):
+        import videopart
+        self.root.deiconify()
+        x, y, x2, y2 = winutil.window_rect(hwnd)
+        size = (x2 - x, y2 - y)
+        rect = region and videopart.clip(
+            (region[0] - x, region[1] - y, region[2] - x, region[3] - y), size)
+        if not rect:
+            self.clear_part()
+            if region:
+                self.info.set("選んだウィンドウの中を囲んでください。")
+            return
+        self.set_part(rect, size)
+
+    def set_part(self, rect, size):
+        self.crop, self.crop_size, self.resized_at = rect, size, None
+        self.part_text.set(f"{rect[2] - rect[0]} × {rect[3] - rect[1]}")
+
+    def find_video(self, hwnd):
+        """動画の位置を別スレッドで調べる。結果は part_found で受け取る"""
+        import videopart
+        self.detecting = True
+        self.part_text.set("動画の位置を調べています…")
+        if self.watcher is None and winutil.class_name(hwnd) in videopart.BROWSERS:
+            self.watcher = videopart.PlayerWatcher(hwnd)
+        watcher = self.watcher
+
+        def work():
+            found = None
+            try:
+                until = time.time() + 6
+                while watcher and time.time() < until and watcher.answered < 8:
+                    if watcher.found:
+                        self.events.put(("part_found", (hwnd, watcher, watcher.found)))
+                        return
+                    time.sleep(0.1)
+                found = videopart.by_motion(hwnd)
+            except Exception:
+                logging.exception("find video")
+            self.events.put(("part_found", (hwnd, None, found)))
+        threading.Thread(target=work, daemon=True).start()
+
+    def part_found(self, value):
+        hwnd, watcher, found = value
+        if self.part.get() != VIDEO or hwnd != (self.rec.hwnd if self.rec else self.selected_hwnd()):
+            return      # 調べている間に選び直された
+        self.detecting = False
+        if watcher is None and self.watcher:
+            self.watcher.stop()     # YouTube ではないページ
+            self.watcher = None
+        if found:
+            self.set_part(*found)
+            if self.state == "idle":
+                self.info.set("" if watcher else
+                              "動いている部分から推定しました。赤枠が違っていたら「囲んで選ぶ」で囲んでください。")
+        elif self.state == "idle":
+            self.clear_part()
+            self.info.set("動画が見つかりませんでした。再生しながらもう一度選ぶか、「囲んで選ぶ」で囲んでください。")
+        else:
+            self.resized_at = float("inf")      # 録画中は前の位置のまま続ける
+            self.part_text.set("")
+
+    def follow_part(self):
+        """録る部分をいまの画面に合わせる。返り値は注意の文（なければ空）"""
+        if self.mode.get() != "window" or self.part.get() == WHOLE:
+            return ""
+        hwnd = self.rec.hwnd if self.rec else self.selected_hwnd()
+        if not hwnd or not winutil.is_window(hwnd) or winutil.is_minimized(hwnd):
+            return ""
+        if self.watcher and self.watcher.found and not self.detecting:
+            if self.watcher.found != (self.crop, self.crop_size):
+                self.set_part(*self.watcher.found)
+        warn = ""
+        size = self.window_size(hwnd)
+        if not self.crop or size == self.crop_size or self.fills_monitor(hwnd):
+            self.resized_at = None
+        elif not self.watcher:
+            now = time.time()
+            if self.part.get() == VIDEO and not self.detecting:
+                if self.resized_at is None:
+                    self.resized_at = now
+                elif now - self.resized_at > 1:     # 大きさが落ち着いてから調べ直す
+                    self.find_video(hwnd)
+            warn = "ウィンドウの大きさが変わったため、録る部分がずれている可能性があります。"
+            if self.detecting:
+                warn = ""
+        if self.rec:
+            self.rec.crop = self.current_crop(hwnd)
+        return warn
+
+    @staticmethod
+    def window_size(hwnd):
+        x, y, x2, y2 = winutil.window_rect(hwnd)
+        return x2 - x, y2 - y
+
+    @staticmethod
+    def fills_monitor(hwnd):
+        rect = winutil.window_rect(hwnd)
+        return rect == winutil.monitor_of(rect)
+
+    def current_crop(self, hwnd):
+        """いま録る部分。決めたあとに全画面になったら、画面全体を動画とみなす"""
+        if not self.crop:
+            return None
+        size = self.window_size(hwnd)
+        if size != self.crop_size and self.fills_monitor(hwnd):
+            return None
+        import videopart
+        return videopart.clip(self.crop, size)
 
     def pick_region(self):
         self.root.withdraw()
@@ -302,7 +520,8 @@ class App:
 
     def save_settings(self):
         cfg = {"folder": self.folder.get(), "fps": int(self.fps.get()),
-               "minutes": self.auto_minutes(), "transcribe": self.auto_tr.get(),
+               "start_value": self.start_value.get(), "stop_mode": self.stop_mode.get(),
+               "stop_value": self.stop_value.get(), "transcribe": self.auto_tr.get(),
                "model": self.model.get(), "cursor": self.cursor.get(),
                "frame": self.show_frame.get()}
         try:
@@ -311,19 +530,15 @@ class App:
         except OSError:
             pass
 
-    def auto_minutes(self):
-        try:
-            return max(0, int(self.minutes.get()))
-        except ValueError:
-            return 0
-
     # ---- 録画対象の枠 ----
     def target_rect(self):
         """いま選ばれている（録画している）部分の画面座標。見えていなければ None"""
         if self.mode.get() == "window":
             hwnd = self.rec.hwnd if self.rec else self.selected_hwnd()
             if hwnd and winutil.is_window(hwnd) and not winutil.is_minimized(hwnd):
-                return winutil.window_rect(hwnd)
+                x, y, x2, y2 = winutil.window_rect(hwnd)
+                crop = self.current_crop(hwnd)
+                return (x + crop[0], y + crop[1], x + crop[2], y + crop[3]) if crop else (x, y, x2, y2)
         elif self.region:
             index, (left, top, right, bottom) = self.region
             monitors = winutil.list_monitors()
@@ -334,11 +549,11 @@ class App:
 
     def track_frame(self):
         try:
-            active = self.state in ("countdown", "recording") or (
+            active = self.state in ("waiting", "countdown", "recording") or (
                 self.state == "idle" and self.root.state() == "normal")
             rect = self.target_rect() if active and self.show_frame.get() else None
             if rect:
-                self.frame.show(rect, overlay.ORANGE if self.state == "recording" and self.warning
+                self.frame.show(rect, overlay.ORANGE if self.state in ("waiting", "recording") and self.warning
                                 else overlay.RED, avoid_inside=self.mode.get() == "region")
             else:
                 self.frame.hide()
@@ -350,8 +565,11 @@ class App:
     def toggle(self):
         if self.state == "idle":
             self.begin()
+        elif self.state == "waiting":
+            self.cancel_wait("予約を取り消しました。")
         elif self.state == "countdown":
             self.set_state("idle")
+            self.root.title(f"{APP_NAME} {__version__}")
             self.status.set("開始を取り消しました。")
         elif self.state == "recording":
             self.finish("停止しました。")
@@ -361,8 +579,10 @@ class App:
         for w in self.inputs:
             readonly = isinstance(w, ttk.Combobox)
             w.configure(state=("readonly" if readonly else "normal") if state == "idle" else "disabled")
+        for update in self.plan_updates:
+            update()
         self.main.configure(
-            text={"idle": "録画開始", "countdown": "取り消す", "recording": "停止して保存",
+            text={"idle": "録画開始", "waiting": "予約を取り消す", "countdown": "取り消す", "recording": "停止して保存",
                   "saving": "保存中…"}[state],
             state="disabled" if state == "saving" else "normal")
 
@@ -377,8 +597,22 @@ class App:
             if winutil.is_minimized(hwnd):
                 self.info.set("対象のウィンドウが最小化されています。表示してから開始してください。")
                 return
+            if self.detecting:
+                self.info.set("動画の位置を調べています。赤枠が出てから開始してください。")
+                return
         elif not self.region:
             self.info.set("「範囲を選ぶ」で録画する範囲を指定してください。")
+            return
+        now = datetime.now()
+        try:
+            start, stop = self.plan(now)
+        except schedule.ScheduleError as e:
+            self.info.set(str(e))
+            return
+        doubt = schedule.doubts(start, stop, now)
+        if doubt and not messagebox.askyesno(APP_NAME, doubt + "\nこのまま進めますか？", default="no"):
+            return
+        if self.state != "idle":
             return
         self.save_settings()
         try:
@@ -390,9 +624,58 @@ class App:
         if free < 2e9:
             self.info.set(f"保存先の空きが {free / 1e9:.1f} GB しかありません。2 GB以上空けてください。")
             return
+        if start:
+            self.start_time, self.stop_time = start, stop
+            self.warning = ""
+            winutil.keep_awake(True)
+            self.set_state("waiting")
+            self.plan_text.set(schedule.describe(start, stop, now))
+            return
+        self.start_time = self.stop_time = None
         self.set_state("countdown")
         self.root.iconify()
         self.countdown(COUNTDOWN)
+
+    # ---- 予約 ----
+    def watch_waiting(self):
+        left = (self.start_time - datetime.now()).total_seconds()
+        if self.mode.get() == "window":
+            hwnd = self.selected_hwnd()
+            if not hwnd or not winutil.is_window(hwnd):
+                self.cancel_wait("予約を取り消しました。")
+                self.root.bell()
+                self.info.set("録画するウィンドウが閉じられたため、予約を取り消しました。選び直してください。")
+                return
+            self.warning = ("対象のウィンドウが最小化されています。開始時に元の大きさへ戻します。"
+                            if winutil.is_minimized(hwnd) else self.follow_part())
+            self.info.set(self.warning)
+        if left <= 1:       # 録画の準備に1秒ほどかかる
+            self.start_reserved()
+            return
+        text = hms(left + 0.999)
+        self.status.set(f"開始まで {text}　　今すぐ開始: Ctrl+Alt+F9")
+        self.root.title(f"予約 {text} {APP_NAME}")
+
+    def start_reserved(self):
+        if self.mode.get() == "window" and winutil.is_minimized(self.selected_hwnd()):
+            winutil.restore_window(self.selected_hwnd())
+            time.sleep(0.5)
+        self.root.iconify()
+        self.set_state("countdown")
+        self.start_recording()
+        if self.state != "recording":
+            winutil.keep_awake(False)
+            self.root.bell()
+
+    def cancel_wait(self, text):
+        winutil.keep_awake(False)
+        self.start_time = self.stop_time = None
+        self.warning = ""
+        self.set_state("idle")
+        self.root.title(f"{APP_NAME} {__version__}")
+        self.root.deiconify()
+        self.info.set("")
+        self.status.set(text)
 
     def countdown(self, n):
         if self.state != "countdown":
@@ -421,6 +704,7 @@ class App:
             kw = {"fps": int(self.fps.get()), "cursor": self.cursor.get()}
             if self.mode.get() == "window":
                 kw["hwnd"] = self.selected_hwnd()
+                kw["crop"] = self.current_crop(kw["hwnd"])
             else:
                 kw["monitor"], kw["crop"] = self.region
             rec = Recorder(self.output_path(), **kw)
@@ -438,7 +722,18 @@ class App:
         self.disk_check = 0.0
         logging.info("start %s size=%sx%s audio=%s", kw, rec.width, rec.height,
                      rec.audio_error or rec.audio.device)
-        self.limit = self.auto_minutes() * 60
+        # 「○分間」は実際に始まった時点から数える
+        begun = datetime.now()
+        if self.stop_mode.get() == schedule.UNTIL and self.stop_time:
+            pass    # 予約したときに決めた日時のまま
+        else:
+            try:
+                self.stop_time = schedule.stop_at(self.stop_mode.get(), self.stop_value.get(), begun)
+            except schedule.ScheduleError:
+                self.stop_time = None
+        self.start_time = None
+        self.start_mode.set(schedule.NOW)   # 次の録画で同じ予約が動かないように
+        self.plan_text.set(schedule.describe(None, self.stop_time, begun))
         winutil.keep_awake(True)
         self.set_state("recording")
 
@@ -657,6 +952,7 @@ class App:
         logging.info("update to %s", self.update_version)
         self.save_settings()
         self.frame.hide()
+        self.clear_part()
         self.root.destroy()
 
     # ---- 定期処理 ----
@@ -664,7 +960,12 @@ class App:
         try:
             if self.handle_events():
                 return
-            if self.state == "recording":
+            if self.state == "idle":
+                self.show_plan()
+                self.follow_part()
+            elif self.state == "waiting":
+                self.watch_waiting()
+            elif self.state == "recording":
                 self.watch_recording()
             if self.job:
                 self.poll_transcription()
@@ -684,7 +985,13 @@ class App:
             while True:
                 kind, value = self.events.get_nowait()
                 if kind == "hotkey":
-                    self.toggle()
+                    if self.state == "waiting":
+                        self.start_reserved()
+                    else:
+                        self.toggle()
+                    continue
+                if kind == "part_found":
+                    self.part_found(value)
                     continue
                 if kind.startswith("update_"):
                     self.handle_update(kind, value)
@@ -715,7 +1022,11 @@ class App:
     def watch_recording(self):
         rec = self.rec
         sec = rec.elapsed()
-        self.status.set(f"録画中　{hms(sec)}　　停止: Ctrl+Alt+F9")
+        left = ""
+        if self.stop_time:
+            remain = max(0, (self.stop_time - datetime.now()).total_seconds())
+            left = f"　　終了まで {hms(remain + 0.999)}"
+        self.status.set(f"録画中　{hms(sec)}{left}　　停止: Ctrl+Alt+F9")
         self.root.title(f"● {hms(sec)} {APP_NAME}")
         if rec.audio:
             self.meter["value"] = min(100, rec.audio.current_level() ** 0.5 * 100)
@@ -730,6 +1041,8 @@ class App:
             warn = "対象のウィンドウが最小化されているため、映像が止まっています。"
         elif rec.lag > 1:
             warn = "PCの処理が追いついていません。60コマなら30コマに下げてください。"
+        part_warn = self.follow_part()
+        warn = warn or part_warn
         self.warning = warn
         self.info.set(warn)
         error = rec.check()
@@ -742,8 +1055,8 @@ class App:
             self.finish(error)
         elif rec.closed or (rec.hwnd and not winutil.is_window(rec.hwnd)):
             self.finish("対象のウィンドウが閉じられました。")
-        elif self.limit and sec >= self.limit:
-            self.finish("設定時間になりました。")
+        elif self.stop_time and datetime.now() >= self.stop_time:
+            self.finish("終了の時間になりました。")
 
     def on_close(self):
         if self.state == "recording":
@@ -757,6 +1070,9 @@ class App:
         if self.state == "saving":
             self.quit_after_save = True
             return
+        if self.state == "waiting" and not messagebox.askyesno(
+                APP_NAME, "録画の予約があります。取り消して終了しますか？"):
+            return
         if self.job:
             if not messagebox.askyesno(APP_NAME, "書き起こしを中止して終了しますか？"):
                 return
@@ -764,6 +1080,7 @@ class App:
             self.job.wait()
             self.tr_done("")
         self.save_settings()
+        self.clear_part()
         self.root.destroy()
 
 

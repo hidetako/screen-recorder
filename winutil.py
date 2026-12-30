@@ -81,6 +81,32 @@ def window_rect(hwnd):
     return r.left, r.top, r.right, r.bottom
 
 
+def class_name(hwnd):
+    buf = ctypes.create_unicode_buffer(256)
+    user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetClassNameW(hwnd, buf, 256)
+    return buf.value
+
+
+def child_rects(hwnd):
+    """見えている子ウィンドウの、親の左上を基準にした範囲"""
+    x, y, _r, _b = window_rect(hwnd)
+    found = set()
+
+    @WNDENUMPROC
+    def visit(child, _):
+        if user32.IsWindowVisible(child):
+            r = wintypes.RECT()
+            user32.GetWindowRect(child, ctypes.byref(r))
+            if r.right - r.left >= 64 and r.bottom - r.top >= 64:
+                found.add((r.left - x, r.top - y, r.right - x, r.bottom - y))
+        return True
+
+    user32.EnumChildWindows.argtypes = [wintypes.HWND, WNDENUMPROC, wintypes.LPARAM]
+    user32.EnumChildWindows(hwnd, visit, 0)
+    return list(found)[:200]
+
+
 def monitor_of(rect):
     """rect と最も広く重なるモニターの範囲"""
     left, top, right, bottom = rect
@@ -135,6 +161,12 @@ def list_monitors():
 def virtual_screen():
     """全モニターを合わせた領域 (x, y, 幅, 高さ)"""
     return tuple(user32.GetSystemMetrics(i) for i in (76, 77, 78, 79))
+
+
+def restore_window(hwnd):
+    """最小化されたウィンドウを、操作中の画面を奪わずに元へ戻す"""
+    user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.ShowWindow(hwnd, 4)
 
 
 def keep_awake(on):
