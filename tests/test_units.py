@@ -11,6 +11,7 @@ import app
 import overlay
 import recorder
 import transcribe
+import updater
 
 
 class Units(unittest.TestCase):
@@ -46,6 +47,20 @@ class Units(unittest.TestCase):
             self.assertFalse(overlay.overlaps(r, (100, 100, 500, 400)))
         for x, y, w, h in overlay.frame_rects(screen, screen):
             self.assertTrue(x >= 0 and y >= 0 and x + w <= 1920 and y + h <= 1080)
+
+    def test_versions(self):
+        self.assertTrue(updater.is_newer("1.0.10", "1.0.9"))
+        self.assertFalse(updater.is_newer("1.0.3", "1.0.3"))
+        self.assertFalse(updater.is_newer("1.0.2", "1.0.3"))
+        for bad in ("latest", "1.0", "1.0.3-beta", "../../x", ""):
+            self.assertFalse(updater.is_newer(bad, "1.0.0"))
+
+    def test_expected_hash(self):
+        name = updater.setup_name("1.2.3")
+        self.assertEqual(updater.expected_hash("a" * 64 + "  " + name + "\n", name), "a" * 64)
+        for bad in ("", "a" * 63 + "  " + name, "a" * 64 + "  other.exe"):
+            with self.assertRaises(updater.UpdateError):
+                updater.expected_hash(bad, name)
 
     def test_outputs(self):
         with tempfile.TemporaryDirectory() as d:

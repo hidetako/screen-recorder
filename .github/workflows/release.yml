@@ -80,7 +80,7 @@ jobs:
 
       - name: インストール → 上書き更新 → アンインストールの確認
         shell: pwsh
-        timeout-minutes: 8
+        timeout-minutes: 14
         run: ./.github/scripts/smoke-test.ps1
 
       - name: 署名のない同梱ファイルの一覧

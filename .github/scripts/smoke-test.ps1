@@ -19,6 +19,10 @@ Set-Content $stale 'old'
 Invoke-Checked $setup ($quiet + "/DIR=`"$dir`"") '上書き更新'
 if (Test-Path $stale) { throw '更新後に古い部品が残っています' }
 Invoke-Checked $exe '--version' '更新後の起動'
+# アプリの「更新する」と同じ手順での入れ替え
+$env:PYTHONUTF8 = '1'
+& .\.venv\Scripts\python.exe tests\update_check.py $setup $exe
+if ($LASTEXITCODE -ne 0) { throw '更新の確認に失敗しました' }
 $uninstaller = Join-Path $dir 'unins000.exe'
 & ./.github/scripts/sign-files.ps1 -VerifyOnly $exe $uninstaller
 Invoke-Checked $uninstaller $quiet 'アンインストール'
