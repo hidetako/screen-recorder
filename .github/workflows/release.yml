@@ -39,13 +39,15 @@ jobs:
         run: |
           if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup -y --no-progress }
 
-      - name: 実際に録画する確認
+      - name: 録画から保存までの確認（作った映像を使用）
         shell: pwsh
+        env:
+          PYTHONUTF8: "1"
         run: |
           python -m venv .venv
           .\.venv\Scripts\python.exe -m pip install -q --require-hashes -r requirements.lock
           if ($LASTEXITCODE -ne 0) { throw "pip failed" }
-          .\.venv\Scripts\python.exe tests\record_check.py $env:RUNNER_TEMP\rec
+          .\.venv\Scripts\python.exe tests\record_check.py $env:RUNNER_TEMP\rec --synthetic
           if ($LASTEXITCODE -ne 0) { throw "録画の確認に失敗しました" }
 
       # ---- 発行元の署名(Azure Artifact Signing)。ID は登録の番号で、鍵ではない ----

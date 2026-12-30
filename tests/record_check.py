@@ -1,5 +1,7 @@
 """実際に画面を録る確認。大きさが偶数・奇数の窓、録画中の変化、途中終了、枠の写り込みを調べる。
-使い方: python tests/record_check.py 出力フォルダ
+使い方: python tests/record_check.py 出力フォルダ [--synthetic]
+--synthetic: 画面を取得できない環境（GitHub の検査用 PC）で、作った映像を流し込んで
+             変換・保存・異常時の処理だけを確かめる
 """
 import subprocess
 import sys
@@ -8,6 +10,7 @@ import time
 import tkinter as tk
 import traceback
 from pathlib import Path
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 import numpy as np
@@ -16,6 +19,31 @@ import overlay
 import recorder
 import winutil
 
+SYNTHETIC = "--synthetic" in sys.argv
+current = [400, 300]
+
+
+class FakeCapture:
+    def __init__(self, **_kw):
+        self.stopped = threading.Event()
+
+    def event(self, fn):
+        setattr(self, fn.__name__, fn)
+        return fn
+
+    def start_free_threaded(self):
+        def feed(n=0):
+            while not self.stopped.wait(0.03):
+                n += 1
+                w, h = current
+                img = np.full((h, w, 4), n % 200, np.uint8)
+                self.on_frame_arrived(SimpleNamespace(frame_buffer=img), None)
+        threading.Thread(target=feed, daemon=True).start()
+        return SimpleNamespace(stop=self.stopped.set)
+
+
+if SYNTHETIC:
+    recorder.WindowsCapture = FakeCapture
 winutil.set_dpi_aware()
 out = Path(sys.argv[1])
 out.mkdir(parents=True, exist_ok=True)
@@ -42,6 +70,7 @@ def on_ui(fn):
 
 
 def size(w, h):
+    current[:] = w, h
     on_ui(lambda: root.geometry(f"{w}x{h}+60+60"))
     time.sleep(0.6)
 
@@ -106,6 +135,8 @@ def run():
     else:
         print("skip 音声機器なし")
 
+    if SYNTHETIC:
+        return
     # 範囲録画に枠が写らないこと
     box = (60, 60, 460, 360)
     on_ui(lambda: frame.show(box, avoid_inside=True))
